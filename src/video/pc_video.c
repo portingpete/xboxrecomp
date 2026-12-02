@@ -297,7 +297,7 @@ size_t pc_video_format(const PcVideoSettings *s, char *out, size_t cap)
         "vsync=%u\n"
         "fps_limit=%u\n"
         "aspect=%s\n"
-        "fov=%g\n"
+        "fov=%.17g\n"
         "motion_blur=%s\n"
         "action_blur=%s\n"
         "aa=%s\n"
@@ -632,66 +632,81 @@ static int valid_settings(const PcVideoSettings *s)
            s->aim_hold <= 1 && s->sprint <= 1 && s->jump <= 1;
 }
 
-/* The new values over the current ones, except where the environment holds a field. */
-static PcVideoSettings merge_unlocked(const PcVideoSettings *base, const PcVideoSettings *wanted, unsigned locked)
+/* Menu edits supply a complete snapshot. File reloads apply only fields
+ * changed on disk, so an unrelated edit cannot roll back a session choice. */
+static int apply_settings(PcVideoSettings *to, const PcVideoSettings *wanted,
+                          const PcVideoSettings *previous_file, unsigned locked)
 {
-    PcVideoSettings r = *wanted;
-    if (locked & PCV_LOCK_WINDOW_SIZE) { r.window_width = base->window_width; r.window_height = base->window_height; }
-    if (locked & PCV_LOCK_WINDOW_MODE) r.borderless = base->borderless;
-    if (locked & PCV_LOCK_INTERNAL) { r.internal_height = base->internal_height; }
-    r.render_override_w = base->render_override_w; r.render_override_h = base->render_override_h;
-    if (locked & PCV_LOCK_SCALE) r.scale = base->scale;
-    if (locked & PCV_LOCK_FILTER) r.nearest = base->nearest;
-    if (locked & PCV_LOCK_VSYNC) r.vsync = base->vsync;
-    if (locked & PCV_LOCK_FPS) r.fps_limit = base->fps_limit;
-    if (locked & PCV_LOCK_ASPECT) r.aspect = base->aspect;
-    if (locked & PCV_LOCK_FOV) r.fov = base->fov;
-    if (locked & PCV_LOCK_BLUR) r.motion_blur_off = base->motion_blur_off;
-    if (locked & PCV_LOCK_AA) r.aa = base->aa;
-    if (locked & PCV_LOCK_AF) r.af = base->af;
-    if (locked & PCV_LOCK_DOF) r.dof = base->dof;
-    if (locked & PCV_LOCK_SHARPEN) r.sharpen = base->sharpen;
-    if (locked & PCV_LOCK_AO_METHOD) r.ao_method = base->ao_method;
-    if (locked & PCV_LOCK_AO_QUALITY) r.ao_quality = base->ao_quality;
-    if (locked & PCV_LOCK_REFLECTIONS) r.reflections = base->reflections;
-    if (locked & PCV_LOCK_RAY_TRACING) r.ray_tracing = base->ray_tracing;
-    if (locked & PCV_LOCK_CROSSHAIR) r.crosshair = base->crosshair;
-    if (locked & PCV_LOCK_HITMARKERS) r.hitmarkers = base->hitmarkers;
-    if (locked & PCV_LOCK_OPTIONAL_SECONDARIES) r.optional_secondaries = base->optional_secondaries;
-    if (locked & PCV_LOCK_LOD_DISTANCE) r.lod_distance = base->lod_distance;
-    if (locked & PCV_LOCK_BULLET_DAMAGE) r.bullet_damage = base->bullet_damage;
-    if (locked & PCV_LOCK_ENEMY_HEALTH) r.enemy_health = base->enemy_health;
-    if (locked & PCV_LOCK_HEADSHOT_INSTAKILL) r.headshot_instakill = base->headshot_instakill;
-    if (locked & PCV_LOCK_SPLIT) r.split_screen = base->split_screen;
-    return r;
+    int changed = 0;
+#define APPLY(field, lock) do { \
+    if (!(locked & (lock)) && to->field != wanted->field && \
+        (!previous_file || previous_file->field != wanted->field)) { \
+        to->field = wanted->field; \
+        changed = 1; \
+    } \
+} while (0)
+    APPLY(internal_height, PCV_LOCK_INTERNAL);
+    APPLY(window_width, PCV_LOCK_WINDOW_SIZE);
+    APPLY(window_height, PCV_LOCK_WINDOW_SIZE);
+    APPLY(borderless, PCV_LOCK_WINDOW_MODE);
+    APPLY(scale, PCV_LOCK_SCALE);
+    APPLY(nearest, PCV_LOCK_FILTER);
+    APPLY(vsync, PCV_LOCK_VSYNC);
+    APPLY(fps_limit, PCV_LOCK_FPS);
+    APPLY(aspect, PCV_LOCK_ASPECT);
+    APPLY(fov, PCV_LOCK_FOV);
+    APPLY(motion_blur_off, PCV_LOCK_BLUR);
+    APPLY(action_blur_off, 0);
+    APPLY(aa, PCV_LOCK_AA);
+    APPLY(af, PCV_LOCK_AF);
+    APPLY(dof, PCV_LOCK_DOF);
+    APPLY(sharpen, PCV_LOCK_SHARPEN);
+    APPLY(ao_method, PCV_LOCK_AO_METHOD);
+    APPLY(ao_quality, PCV_LOCK_AO_QUALITY);
+    APPLY(reflections, PCV_LOCK_REFLECTIONS);
+    APPLY(ray_tracing, PCV_LOCK_RAY_TRACING);
+    APPLY(crosshair, PCV_LOCK_CROSSHAIR);
+    APPLY(hitmarkers, PCV_LOCK_HITMARKERS);
+    APPLY(optional_secondaries, PCV_LOCK_OPTIONAL_SECONDARIES);
+    APPLY(lod_distance, PCV_LOCK_LOD_DISTANCE);
+    APPLY(bullet_damage, PCV_LOCK_BULLET_DAMAGE);
+    APPLY(enemy_health, PCV_LOCK_ENEMY_HEALTH);
+    APPLY(headshot_instakill, PCV_LOCK_HEADSHOT_INSTAKILL);
+    APPLY(sprint, 0);
+    APPLY(jump, 0);
+    APPLY(aim_hold, 0);
+    APPLY(split_screen, PCV_LOCK_SPLIT);
+#undef APPLY
+    return changed;
 }
 
 /* Serialize file reads with menu writes. Readers of published settings never
  * hold the file lock, and resize callbacks run after both locks are released. */
 static int publish(const PcVideoSettings *wanted, int persist)
 {
-    PcVideoSettings next, file_next, before, loaded;
+    PcVideoSettings next, file_next, before;
+    int changed;
     unsigned ow, oh, nw, nh, orw, orh, nrw, nrh;
     PcVideoResizeHook hook;
     pc_video_init();
     FILE_LOCK();
-    if (!persist) {
-        char old_text[1024], new_text[1024];
-        loaded = s_file;
-        if (load_file(&loaded) <= 0) { FILE_UNLOCK(); return 0; }
-        loaded = merge_unlocked(&s_file, &loaded, s_locked);
-        pc_video_format(&s_file, old_text, sizeof(old_text));
-        pc_video_format(&loaded, new_text, sizeof(new_text));
-        if (!strcmp(old_text, new_text)) { FILE_UNLOCK(); return 0; }
-        wanted = &loaded;
+    file_next = s_file;
+    if (persist) {
+        if (!valid_settings(wanted)) { FILE_UNLOCK(); return 0; }
+        apply_settings(&file_next, wanted, NULL, s_locked);
+    } else {
+        if (load_file(&file_next) <= 0 || !valid_settings(&file_next)) { FILE_UNLOCK(); return 0; }
+        wanted = &file_next;
     }
-    if (!valid_settings(wanted)) { FILE_UNLOCK(); return 0; }
     WRITE_LOCK();
-    before = s_cur;
-    next = merge_unlocked(&s_cur, wanted, s_locked);
-    /* The file keeps the player's choice for every field the environment does not pin. */
-    file_next = merge_unlocked(&s_file, wanted, s_locked);
-    file_next.render_override_w = file_next.render_override_h = 0;
+    before = next = s_cur;
+    changed = apply_settings(&next, wanted, persist ? NULL : &s_file, s_locked);
+    if (!persist && !changed) {
+        s_file = file_next;  /* Keep launcher choices even when pinned for this session. */
+        WRITE_UNLOCK();
+        FILE_UNLOCK();
+        return 0;
+    }
     s_cur = next;
     publish_mirrors(&s_cur);
     hook = s_resize_hook;
