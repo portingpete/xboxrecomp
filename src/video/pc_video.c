@@ -337,25 +337,29 @@ size_t pc_video_format(const PcVideoSettings *s, char *out, size_t cap)
 }
 
 #if defined(_WIN32)
-static void save_file(const PcVideoSettings *s)
+static int save_file(const PcVideoSettings *s)
 {
     char text[1024], tmp[sizeof(s_path) + 8], dir[sizeof(s_path)], *slash;
     size_t n = pc_video_format(s, text, sizeof(text));
     FILE *f;
-    if (!n || n >= sizeof(text) || !s_path[0]) return;
+    if (!n || n >= sizeof(text) || !s_path[0]) return 0;
     snprintf(dir, sizeof(dir), "%s", s_path);
     slash = strrchr(dir, '\\'); if (!slash) slash = strrchr(dir, '/');
     if (slash) { *slash = 0; CreateDirectoryA(dir, NULL); }
     snprintf(tmp, sizeof(tmp), "%s.tmp", s_path);
     f = fopen(tmp, "wb");
-    if (!f) { fprintf(stderr, "[VIDEO] cannot write %s\n", tmp); return; }
-    if (fwrite(text, 1, n, f) != n) { fclose(f); DeleteFileA(tmp); return; }
-    if (fclose(f) != 0) { DeleteFileA(tmp); return; }
-    if (!MoveFileExA(tmp, s_path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    if (!f) { fprintf(stderr, "[VIDEO] cannot write %s\n", tmp); return 0; }
+    if (fwrite(text, 1, n, f) != n) { fclose(f); DeleteFileA(tmp); return 0; }
+    if (fclose(f) != 0) { DeleteFileA(tmp); return 0; }
+    if (!MoveFileExA(tmp, s_path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         fprintf(stderr, "[VIDEO] cannot replace %s: %lu\n", s_path, GetLastError());
+        DeleteFileA(tmp);
+        return 0;
+    }
+    return 1;
 }
 #else
-static void save_file(const PcVideoSettings *s) { (void)s; }
+static int save_file(const PcVideoSettings *s) { (void)s; return 0; }
 #endif
 
 static int load_file(PcVideoSettings *s)
@@ -688,11 +692,12 @@ static int publish(const PcVideoSettings *wanted, int persist)
     /* The file keeps the player's choice for every field the environment does not pin. */
     file_next = merge_unlocked(&s_file, wanted, s_locked);
     file_next.render_override_w = file_next.render_override_h = 0;
-    s_cur = next; s_file = file_next;
+    s_cur = next;
     publish_mirrors(&s_cur);
     hook = s_resize_hook;
     WRITE_UNLOCK();
-    if (persist) save_file(&file_next);
+    /* A failed save leaves the previous on-disk snapshot current for polling. */
+    if (!persist || save_file(&file_next)) s_file = file_next;
 #if defined(_WIN32)
     InterlockedIncrement(&s_generation);
 #else
@@ -739,10 +744,10 @@ void pc_video_note_borderless(unsigned borderless)
     if (s_cur.borderless == borderless) { WRITE_UNLOCK(); FILE_UNLOCK(); return; }
     s_cur.borderless = borderless;
     /* F11 works even where the environment chose the starting mode; only an unpinned choice is remembered. */
-    if (!(s_locked & PCV_LOCK_WINDOW_MODE)) s_file.borderless = borderless;
     file = s_file;
+    file.borderless = borderless;
     WRITE_UNLOCK();
-    if (!(s_locked & PCV_LOCK_WINDOW_MODE)) save_file(&file);
+    if (!(s_locked & PCV_LOCK_WINDOW_MODE) && save_file(&file)) s_file = file;
     FILE_UNLOCK();
 }
 
