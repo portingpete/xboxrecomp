@@ -27,6 +27,7 @@ const unsigned pc_video_enemy_health_count = 8;
 #if defined(_WIN32)
 static INIT_ONCE s_once = INIT_ONCE_STATIC_INIT;
 static SRWLOCK s_lock = SRWLOCK_INIT;
+static SRWLOCK s_file_lock = SRWLOCK_INIT;
 static volatile LONG s_generation, s_aspect, s_fov_milli, s_blur_off, s_split;
 static DWORD s_poll_at;
 #else
@@ -336,25 +337,29 @@ size_t pc_video_format(const PcVideoSettings *s, char *out, size_t cap)
 }
 
 #if defined(_WIN32)
-static void save_file(const PcVideoSettings *s)
+static int save_file(const PcVideoSettings *s)
 {
     char text[1024], tmp[sizeof(s_path) + 8], dir[sizeof(s_path)], *slash;
     size_t n = pc_video_format(s, text, sizeof(text));
     FILE *f;
-    if (!n || n >= sizeof(text) || !s_path[0]) return;
+    if (!n || n >= sizeof(text) || !s_path[0]) return 0;
     snprintf(dir, sizeof(dir), "%s", s_path);
     slash = strrchr(dir, '\\'); if (!slash) slash = strrchr(dir, '/');
     if (slash) { *slash = 0; CreateDirectoryA(dir, NULL); }
     snprintf(tmp, sizeof(tmp), "%s.tmp", s_path);
     f = fopen(tmp, "wb");
-    if (!f) { fprintf(stderr, "[VIDEO] cannot write %s\n", tmp); return; }
-    if (fwrite(text, 1, n, f) != n) { fclose(f); DeleteFileA(tmp); return; }
-    if (fclose(f) != 0) { DeleteFileA(tmp); return; }
-    if (!MoveFileExA(tmp, s_path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    if (!f) { fprintf(stderr, "[VIDEO] cannot write %s\n", tmp); return 0; }
+    if (fwrite(text, 1, n, f) != n) { fclose(f); DeleteFileA(tmp); return 0; }
+    if (fclose(f) != 0) { DeleteFileA(tmp); return 0; }
+    if (!MoveFileExA(tmp, s_path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         fprintf(stderr, "[VIDEO] cannot replace %s: %lu\n", s_path, GetLastError());
+        DeleteFileA(tmp);
+        return 0;
+    }
+    return 1;
 }
 #else
-static void save_file(const PcVideoSettings *s) { (void)s; }
+static int save_file(const PcVideoSettings *s) { (void)s; return 0; }
 #endif
 
 static int load_file(PcVideoSettings *s)
@@ -540,6 +545,8 @@ void pc_video_test_reset(const char *path)
 #define READ_UNLOCK() ReleaseSRWLockShared(&s_lock)
 #define WRITE_LOCK() AcquireSRWLockExclusive(&s_lock)
 #define WRITE_UNLOCK() ReleaseSRWLockExclusive(&s_lock)
+#define FILE_LOCK() AcquireSRWLockExclusive(&s_file_lock)
+#define FILE_UNLOCK() ReleaseSRWLockExclusive(&s_file_lock)
 #else
 void pc_video_init(void) { if (!s_once_done) { s_once_done = 1; do_init(NULL); } }
 void pc_video_test_reset(const char *path) { s_once_done = 1; s_resize_hook = NULL; s_rt_support = NULL; s_generation = 0; do_init(path); }
@@ -547,6 +554,8 @@ void pc_video_test_reset(const char *path) { s_once_done = 1; s_resize_hook = NU
 #define READ_UNLOCK() ((void)0)
 #define WRITE_LOCK() ((void)0)
 #define WRITE_UNLOCK() ((void)0)
+#define FILE_LOCK() ((void)0)
+#define FILE_UNLOCK() ((void)0)
 #endif
 
 void pc_video_get(PcVideoSettings *out)
@@ -657,31 +666,44 @@ static PcVideoSettings merge_unlocked(const PcVideoSettings *base, const PcVideo
     return r;
 }
 
-static int publish(const PcVideoSettings *wanted, int announce, int persist)
+/* Serialize file reads with menu writes. Readers of published settings never
+ * hold the file lock, and resize callbacks run after both locks are released. */
+static int publish(const PcVideoSettings *wanted, int persist)
 {
-    PcVideoSettings next, file_next, before;
+    PcVideoSettings next, file_next, before, loaded;
     unsigned ow, oh, nw, nh, orw, orh, nrw, nrh;
     PcVideoResizeHook hook;
     pc_video_init();
-    if (!valid_settings(wanted)) return 0;
+    FILE_LOCK();
+    if (!persist) {
+        char old_text[1024], new_text[1024];
+        loaded = s_file;
+        if (load_file(&loaded) <= 0) { FILE_UNLOCK(); return 0; }
+        loaded = merge_unlocked(&s_file, &loaded, s_locked);
+        pc_video_format(&s_file, old_text, sizeof(old_text));
+        pc_video_format(&loaded, new_text, sizeof(new_text));
+        if (!strcmp(old_text, new_text)) { FILE_UNLOCK(); return 0; }
+        wanted = &loaded;
+    }
+    if (!valid_settings(wanted)) { FILE_UNLOCK(); return 0; }
     WRITE_LOCK();
     before = s_cur;
     next = merge_unlocked(&s_cur, wanted, s_locked);
     /* The file keeps the player's choice for every field the environment does not pin. */
     file_next = merge_unlocked(&s_file, wanted, s_locked);
     file_next.render_override_w = file_next.render_override_h = 0;
-    s_cur = next; s_file = file_next;
+    s_cur = next;
     publish_mirrors(&s_cur);
     hook = s_resize_hook;
     WRITE_UNLOCK();
-    if (persist) save_file(&file_next);
-    if (announce) {
+    /* A failed save leaves the previous on-disk snapshot current for polling. */
+    if (!persist || save_file(&file_next)) s_file = file_next;
 #if defined(_WIN32)
-        InterlockedIncrement(&s_generation);
+    InterlockedIncrement(&s_generation);
 #else
-        s_generation++;
+    s_generation++;
 #endif
-    }
+    FILE_UNLOCK();
     pc_video_render_size_for(&before, &ow, &oh);
     pc_video_render_size_for(&next, &nw, &nh);
     pc_video_raster_size_for(&before, &orw, &orh);
@@ -690,29 +712,18 @@ static int publish(const PcVideoSettings *wanted, int announce, int persist)
     return 1;
 }
 
-int pc_video_set(const PcVideoSettings *wanted) { return publish(wanted, 1, 1); }
+int pc_video_set(const PcVideoSettings *wanted) { return publish(wanted, 1); }
 
 void pc_video_poll_file(void)
 {
 #if defined(_WIN32)
     DWORD now = GetTickCount();
-    PcVideoSettings wanted, before;
-    char old_text[1024], new_text[1024];
     pc_video_init();
     if ((DWORD)(now - s_poll_at) < 250u) return;
     s_poll_at = now;
-    READ_LOCK();
-    before = s_file;
-    READ_UNLOCK();
-    wanted = before;
-    if (load_file(&wanted) <= 0 || !valid_settings(&wanted)) return;
-    wanted = merge_unlocked(&before, &wanted, s_locked);
-    pc_video_format(&before, old_text, sizeof(old_text));
-    pc_video_format(&wanted, new_text, sizeof(new_text));
-    if (strcmp(old_text, new_text) == 0) return;
     /* Reuse the in-game path: generation, camera mirrors and queued renderer resize.
      * Do not write back over the launcher's atomic replacement. */
-    if (publish(&wanted, 1, 0)) fprintf(stderr, "[VIDEO] launcher settings applied live\n");
+    if (publish(NULL, 0)) fprintf(stderr, "[VIDEO] launcher settings applied live\n");
 #endif
 }
 
@@ -720,7 +731,7 @@ void pc_video_reset(void)
 {
     PcVideoSettings d;
     pc_video_defaults(&d);
-    publish(&d, 1, 1);
+    pc_video_set(&d);
 }
 
 void pc_video_note_borderless(unsigned borderless)
@@ -728,14 +739,16 @@ void pc_video_note_borderless(unsigned borderless)
     PcVideoSettings file;
     pc_video_init();
     borderless = borderless ? 1u : 0u;
+    FILE_LOCK();
     WRITE_LOCK();
-    if (s_cur.borderless == borderless) { WRITE_UNLOCK(); return; }
+    if (s_cur.borderless == borderless) { WRITE_UNLOCK(); FILE_UNLOCK(); return; }
     s_cur.borderless = borderless;
     /* F11 works even where the environment chose the starting mode; only an unpinned choice is remembered. */
-    if (!(s_locked & PCV_LOCK_WINDOW_MODE)) s_file.borderless = borderless;
     file = s_file;
+    file.borderless = borderless;
     WRITE_UNLOCK();
-    if (!(s_locked & PCV_LOCK_WINDOW_MODE)) save_file(&file);
+    if (!(s_locked & PCV_LOCK_WINDOW_MODE) && save_file(&file)) s_file = file;
+    FILE_UNLOCK();
 }
 
 void pc_video_render_size(unsigned *w, unsigned *h)
