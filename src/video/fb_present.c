@@ -1075,7 +1075,9 @@ static DWORD WINAPI fb_thread(LPVOID unused)
             need_draw = 1;
         }
         {
-            const unsigned generation = pc_video_generation();
+            unsigned generation;
+            pc_video_poll_file();
+            generation = pc_video_generation();
             if (generation != applied_generation) { applied_generation = generation; fb_apply_video(hwnd); need_draw = 1; }
         }
         {
