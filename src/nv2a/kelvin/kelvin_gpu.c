@@ -401,11 +401,12 @@ static const char kgpu_hlsl_clear[] =
 
 /* The Video Settings page asks for another raster size: it is applied between two frames, on the thread that
  * owns the surfaces (kg_apply_pending_size, at the end of a flip), so no draw ever straddles it. */
-static volatile LONG64 s_pending_size;      /* raster width, raster height, output width, output height: 16 bits each */
+static volatile LONG s_size_dirty = 1;
 static void kgpu_request_host_size(unsigned int w, unsigned int h, unsigned int ow, unsigned int oh)
 {
-    if (w < 640 || h < 480 || w > 8192 || h > 8192 || (uint64_t)w * h > 16777216u || ow < 640 || oh < 480 || ow > 2 * w || oh > 2 * h) return;
-    InterlockedExchange64(&s_pending_size, ((LONG64)w << 48) | ((LONG64)h << 32) | ((LONG64)ow << 16) | (LONG64)oh);
+    /* The menu and presenter can finish their callbacks out of order. */
+    (void)w; (void)h; (void)ow; (void)oh;
+    InterlockedExchange(&s_size_dirty, 1);
 }
 
 static void kgpu_vs_precompile(void);
@@ -448,8 +449,10 @@ bool kgpu_init(void)
         /* The raster size is the player's internal resolution (pc_video.c): RECOMP_RENDER_WIDTH/HEIGHT still
          * override it, and the Video Settings page changes it while the game runs (kgpu_request_host_size). */
         unsigned int rw, rh, ow, oh;
-        pc_video_raster_size(&rw, &rh);
-        pc_video_render_size(&ow, &oh);
+        PcVideoSettings settings;
+        pc_video_get(&settings);
+        pc_video_raster_size_for(&settings, &rw, &rh);
+        pc_video_render_size_for(&settings, &ow, &oh);
         G.host_w = rw; G.host_h = rh;
         /* smaller under SSAA; larger under the DLSS modes, which bring the world up to it (kelvin_gpu_dlss.inc) */
         G.out_w = ow < 2 * rw ? ow : 2 * rw; G.out_h = oh < 2 * rh ? oh : 2 * rh;
@@ -2233,10 +2236,15 @@ static void flip_readback(KGpuSurf *cs, uint32_t aspect_w, uint32_t aspect_h)
  * new one the next time a draw or clear names it. Their contents are one frame old at most. */
 static void kg_apply_pending_size(void)
 {
-    const ULONG64 want = (ULONG64)s_pending_size;
-    unsigned int w = (unsigned int)(want >> 48), h = (unsigned int)((want >> 32) & 0xFFFFu);
-    unsigned int ow = (unsigned int)((want >> 16) & 0xFFFFu), oh = (unsigned int)(want & 0xFFFFu), i;
-    if (!want || (w == G.host_w && h == G.host_h && ow == G.out_w && oh == G.out_h)) return;
+    PcVideoSettings settings;
+    unsigned int w, h, ow, oh, i;
+    if (!s_size_dirty || !InterlockedExchange(&s_size_dirty, 0)) return;
+    pc_video_get(&settings);
+    pc_video_raster_size_for(&settings, &w, &h);
+    pc_video_render_size_for(&settings, &ow, &oh);
+    if (w < 640 || h < 480 || w > 8192 || h > 8192 || (uint64_t)w * h > 16777216u ||
+        ow < 640 || oh < 480 || ow > 2 * w || oh > 2 * h) return;
+    if (w == G.host_w && h == G.host_h && ow == G.out_w && oh == G.out_h) return;
     if (w != G.host_w || h != G.host_h) {
         for (i = 0; i < KG_MAX_SURF; i++)
             if (G.surf[i].used && G.surf[i].gw == 640 && G.surf[i].gh == 480) surf_free(&G.surf[i]);
